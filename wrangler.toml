@@ -1,0 +1,13 @@
+name = "openrouter-proxy-worker"
+main = "src/index.js"
+compatibility_date = "2026-02-16"
+
+# Secrets (set via `wrangler secret put`, NOT here):
+#   OPENROUTER_API_KEY        — server-side OpenRouter API key
+#   ALLOWED_CLIENT_TOKENS     — comma-separated list of valid client tokens
+
+# Optional vars:
+# [vars]
+# OPENROUTER_BASE     = "https://openrouter.ai"
+# STRIP_PATH_PREFIX   = "/api"
+# ALLOWED_ORIGIN      = "https://your.domain.com"

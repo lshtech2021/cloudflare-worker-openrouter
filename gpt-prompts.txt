@@ -1,0 +1,241 @@
+
+
+The key issue is that Cloudflare Workers' default `fetch` may buffer the response. To guarantee true streaming (SSE / chunked), you need to use a `TransformStream` to pipe the upstream body chunk-by-chunk to the client. This ensures compatibility with OpenAI SDK streaming (`stream=True`) and `httpx.stream`.
+
+```javascript name=src/index.js
+// Cloudflare Worker - validate client token, inject server OpenRouter key,
+// and TRUE STREAM the upstream response body chunk-by-chunk to the client.
+export default {
+  async fetch(request, env, ctx) {
+    try {
+      const origin = request.headers.get('Origin') || '*';
+      const corsHeaders = {
+        'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || origin,
+        'Access-Control-Allow-Methods': 'POST,OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      };
+
+      // ---- CORS preflight ----
+      if (request.method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: { ...corsHeaders, 'Access-Control-Max-Age': '86400' }
+        });
+      }
+
+      // ---- Only POST ----
+      if (request.method !== 'POST') {
+        return new Response('Method Not Allowed', {
+          status: 405,
+          headers: { Allow: 'POST,OPTIONS', ...corsHeaders }
+        });
+      }
+
+      // ---- Validate client token ----
+      const authHeader = request.headers.get('Authorization') || '';
+      const clientToken = authHeader.replace(/^\s*Bearer\s+/i, '').trim();
+      if (!clientToken) {
+        return new Response('Missing Authorization header', {
+          status: 401,
+          headers: { ...corsHeaders, 'WWW-Authenticate': 'Bearer' }
+        });
+      }
+
+      const rawAllowed = env.ALLOWED_CLIENT_TOKENS || '';
+      const allowedTokens = rawAllowed.split(/[\s,]+/).map(t => t.trim()).filter(Boolean);
+      if (allowedTokens.length === 0) {
+        return new Response('Server misconfiguration: no client tokens configured', {
+          status: 500, headers: corsHeaders
+        });
+      }
+      if (!allowedTokens.includes(clientToken)) {
+        return new Response('Forbidden: invalid client token', {
+          status: 403, headers: corsHeaders
+        });
+      }
+
+      // ---- Server OpenRouter key ----
+      const serverKey = env.OPENROUTER_API_KEY;
+      if (!serverKey) {
+        return new Response('Server misconfiguration: OPENROUTER_API_KEY not set', {
+          status: 500, headers: corsHeaders
+        });
+      }
+
+      // ---- Build upstream URL ----
+      const base = (env.OPENROUTER_BASE || 'https://openrouter.ai').replace(/\/$/, '');
+      const incoming = new URL(request.url);
+      const strip = env.STRIP_PATH_PREFIX ? env.STRIP_PATH_PREFIX.replace(/\/$/, '') : '';
+      let path = incoming.pathname;
+      if (strip && path.startsWith(strip)) {
+        path = path.slice(strip.length) || '/';
+      }
+      const targetUrl = base + path + incoming.search;
+
+      // ---- Prepare forwarded headers ----
+      const fwdHeaders = new Headers();
+      for (const [k, v] of request.headers.entries()) {
+        const kl = k.toLowerCase();
+        // Skip hop-by-hop and auth headers
+        if (['host', 'authorization', 'connection', 'keep-alive',
+             'transfer-encoding', 'upgrade'].includes(kl)) continue;
+        fwdHeaders.set(k, v);
+      }
+      // Inject server OpenRouter key
+      fwdHeaders.set('Authorization', `Bearer ${serverKey}`);
+      // Ensure content-type is present
+      if (!fwdHeaders.has('Content-Type')) {
+        fwdHeaders.set('Content-Type', 'application/json');
+      }
+
+      // ---- Fetch upstream (streaming) ----
+      const upstream = await fetch(targetUrl, {
+        method: 'POST',
+        headers: fwdHeaders,
+        body: request.body,
+        redirect: 'follow'
+      });
+
+      // ---- If upstream has no body, return as-is ----
+      if (!upstream.body) {
+        return new Response(null, {
+          status: upstream.status,
+          statusText: upstream.statusText,
+          headers: { ...corsHeaders }
+        });
+      }
+
+      // ---- Stream upstream body chunk-by-chunk via TransformStream ----
+      const { readable, writable } = new TransformStream();
+
+      // Pipe in background so we can return the readable immediately
+      ctx.waitUntil(
+        (async () => {
+          const reader = upstream.body.getReader();
+          const writer = writable.getWriter();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              await writer.write(value);
+            }
+          } catch (err) {
+            // If client disconnects or upstream errors, abort gracefully
+          } finally {
+            try { writer.close(); } catch (_) {}
+            reader.releaseLock();
+          }
+        })()
+      );
+
+      // ---- Build response headers ----
+      const respHeaders = new Headers();
+
+      // Copy safe upstream headers
+      const hopByHop = new Set([
+        'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+        'te', 'trailer', 'transfer-encoding', 'upgrade'
+      ]);
+      for (const [k, v] of upstream.headers.entries()) {
+        if (hopByHop.has(k.toLowerCase())) continue;
+        respHeaders.set(k, v);
+      }
+
+      // Ensure streaming-friendly headers
+      // If upstream sends text/event-stream (SSE), preserve it
+      const upstreamCT = upstream.headers.get('Content-Type') || '';
+      if (upstreamCT) {
+        respHeaders.set('Content-Type', upstreamCT);
+      }
+      respHeaders.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+      respHeaders.set('X-Accel-Buffering', 'no');       // Nginx: disable buffering
+      respHeaders.delete('Content-Length');               // Remove — we're streaming chunks
+      respHeaders.delete('Content-Encoding');             // Remove — avoid double compression
+
+      // CORS
+      respHeaders.set('Access-Control-Allow-Origin', env.ALLOWED_ORIGIN || origin);
+      respHeaders.set('Access-Control-Allow-Methods', 'POST,OPTIONS');
+      respHeaders.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+      // Return the readable stream immediately — client receives chunks as they arrive
+      return new Response(readable, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers: respHeaders
+      });
+    } catch (err) {
+      return new Response('Proxy error', { status: 502 });
+    }
+  }
+}
+```
+
+```toml name=wrangler.toml
+name = "openrouter-proxy-worker"
+main = "src/index.js"
+compatibility_date = "2026-02-16"
+
+# Secrets (set via `wrangler secret put`, NOT here):
+#   OPENROUTER_API_KEY        — server-side OpenRouter API key
+#   ALLOWED_CLIENT_TOKENS     — comma-separated list of valid client tokens
+
+# Optional vars:
+# [vars]
+# OPENROUTER_BASE     = "https://openrouter.ai"
+# STRIP_PATH_PREFIX   = "/api"
+# ALLOWED_ORIGIN      = "https://your.domain.com"
+```
+
+### What makes this truly stream
+
+| Technique | Why it matters |
+|---|---|
+| `TransformStream` + `ctx.waitUntil()` | The `readable` side is returned to the client **immediately**. Chunks are piped from upstream → `writable` → `readable` → client as they arrive. No buffering. |
+| `Content-Length` removed | Prevents the runtime from waiting for a known body size before flushing. |
+| `Content-Encoding` removed | Avoids double-compression which can cause buffering. |
+| `Cache-Control: no-cache, no-store` | Prevents any intermediate cache from buffering the stream. |
+| `X-Accel-Buffering: no` | Tells Nginx-based reverse proxies (if any) not to buffer. |
+| Upstream `Content-Type` preserved | If OpenRouter returns `text/event-stream` (SSE), the client sees the same content type and can parse SSE events as they arrive. |
+
+### Client-side usage (Python / OpenAI SDK)
+
+```python name=example_client.py
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://openrouter-api.shidengineer.com/api/v1",
+    api_key="<YOUR_CLIENT_TOKEN>",   # validated by the Worker
+)
+
+# Streaming completion — chunks arrive in real time
+stream = client.chat.completions.create(
+    model="minimax/minimax-m2.5",
+    messages=[{"role": "user", "content": "Hello!"}],
+    stream=True,
+)
+
+for chunk in stream:
+    delta = chunk.choices[0].delta
+    if delta.content:
+        print(delta.content, end="", flush=True)
+```
+
+### Setup checklist
+
+```bash
+# 1. Set secrets
+wrangler secret put OPENROUTER_API_KEY
+# paste your OpenRouter API key
+
+wrangler secret put ALLOWED_CLIENT_TOKENS
+# paste comma-separated client tokens, e.g.: token1,token2
+
+# 2. (Optional) If client calls /api/v1/... but upstream expects /v1/...
+# Add to wrangler.toml under [vars]:
+# STRIP_PATH_PREFIX = "/api"
+
+# 3. Deploy
+wrangler deploy
+```
+
+If you still get 403, add `STRIP_PATH_PREFIX = "/api"` to your Worker env (since your client calls `/api/v1/chat/completions` but OpenRouter expects `/v1/chat/completions`). That's the most likely remaining cause.
